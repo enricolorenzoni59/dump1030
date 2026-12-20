@@ -23,7 +23,7 @@ TEST(json_line_for_allcall) {
   CHECK_STR(j,
             "{\"type\":\"uplink\",\"t_us\":1797789123456789.250,\"sample\":123456789,\"fmt\":\"P6\",\"bits\":56,"
             "\"uf\":11,\"hex\":\"" + bits_to_hex(sample_event().bits.data(), 56) + "\","
-            "\"addr\":\"FFFFFF\",\"allcall\":true,\"snr_db\":18.6,\"width_us\":16.30,\"cfo_hz\":-1840,"
+            "\"addr\":\"FFFFFF\",\"addr_verified\":true,\"allcall\":true,\"snr_db\":18.6,\"width_us\":16.30,\"cfo_hz\":-1840,"
             "\"conf\":0.973,\"votes\":8,\"p1_db\":-0.4,\"p2_db\":-0.4,\"pr\":1,\"si\":35}");
 }
 

@@ -26,6 +26,7 @@ std::string format_json(const Event& e, int64_t t_ns) {
     add(",\"uf\":%d,\"hex\":\"", e.msg.uf);
     s += bits_to_hex(e.bits.data(), e.bits.size()) + "\"";
     add(",\"addr\":\"%06X\"", e.msg.address);
+    s += e.msg.addr_verified ? ",\"addr_verified\":true" : ",\"addr_verified\":false";
     if (e.msg.uf == 11) s += e.msg.allcall ? ",\"allcall\":true" : ",\"allcall\":false";
   }
   if (!e.decoded) s += ",\"decoded\":false";

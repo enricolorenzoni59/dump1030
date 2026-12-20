@@ -100,3 +100,23 @@ TEST(uf16_tcas_broadcast_carries_sender_address) {
   CHECK_EQ(u.uds, 0x32);
   CHECK_EQ(int(u.tcas_addr), 0x4D248E);
 }
+
+TEST(parse_rejects_short_unknown_or_null_input) {
+  CHECK(!parse_uplink(nullptr, 0).valid);
+  std::vector<uint8_t> one{1};
+  CHECK(!parse_uplink(one.data(), one.size()).valid);
+  std::vector<uint8_t> uf3(56, 0); uf3[3] = 1; uf3[4] = 1;  // UF 3 is not defined
+  CHECK(!parse_uplink(uf3.data(), uf3.size()).valid);
+  std::vector<uint8_t> z24(24, 0);
+  CHECK(!parse_uplink(z24.data(), z24.size()).valid);
+}
+
+// Only UF11 parity is checked against a known address; elsewhere the address is merely recovered.
+TEST(address_verified_only_for_allcall) {
+  UplinkSpec a; a.uf = 11; a.pr = 1; a.si = 35;
+  auto b = build_uplink(a);
+  CHECK(parse_uplink(b.data(), b.size()).addr_verified);
+  UplinkSpec r; r.uf = 4; r.address = 0x4D2258; r.di = 3; r.sis = 35;
+  b = build_uplink(r);
+  CHECK(!parse_uplink(b.data(), b.size()).addr_verified);
+}

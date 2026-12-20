@@ -84,12 +84,21 @@ void Detector::process_block(uint64_t b, bool final, std::vector<Event>& out) {
       env[j] = float(acc / double(cnt));
     }
   }
-  // noise: median envelope of this block (deterministic per block, independent of chunking)
+  // noise: median envelope of this block (deterministic per block, independent of chunking).
+  // A short final block may be mostly signal: then keep the previous block's estimate.
   {
     std::vector<float> s;
     for (uint64_t a = bs; a < be; a += 3) s.push_back(env[size_t(a - r0)]);
     std::nth_element(s.begin(), s.begin() + long(s.size() / 2), s.end());
-    noise_ = s[s.size() / 2];
+    const double m = s[s.size() / 2];
+    if (be - bs >= block_ / 2 || noise_ <= 0) noise_ = m;
+    else noise_ = std::min(noise_, m);
+  }
+  // A short final block with no history: use a low quantile so the burst is not taken as noise.
+  if (be - bs < block_ / 2 && b == 0) {
+    std::vector<float> s(env.begin(), env.end());
+    std::nth_element(s.begin(), s.begin() + long(s.size() / 10), s.end());
+    noise_ = std::max(1e-9, double(s[s.size() / 10]) * 2.56);  // Rayleigh: median / 10th percentile = 2.56
   }
   const float thr = float(noise_ * std::pow(10.0, c_.threshold_db / 20.0));
   // runs above threshold, merging short dips (phase reversals)
@@ -120,10 +129,12 @@ void Detector::process_block(uint64_t b, bool final, std::vector<Event>& out) {
   };
   for (const auto& r : runs) {
     const uint64_t s_abs = r0 + uint64_t(r.s);
-    if (s_abs < bs || s_abs >= be) continue;
+    // Ownership: the neighbouring block may place the edge a little differently (its own noise
+    // estimate), so accept a margin on both sides and drop the duplicate by P6 time below.
+    const uint64_t margin = uint64_t(2.0 * us_);
+    if (s_abs + margin < bs || s_abs >= be + margin) continue;
     const double w = double(r.e - r.s) / us_;
     if (!((w > 14.5 && w < 19.0) || (w > 28.5 && w < 33.0))) continue;
-    ++n_p6_;
     Event ev = demod(s_abs, r0 + uint64_t(r.e));
     ev.width_us = ev.decoded ? (double(r0 + uint64_t(r.e)) - ev.p6_start) / us_ : w;
     const double lvl = median_env(r);
@@ -132,12 +143,18 @@ void Detector::process_block(uint64_t b, bool final, std::vector<Event>& out) {
     const double tol = 0.3 * us_;
     for (const auto& q : runs) {
       const double dw = double(q.e - q.s) / us_;
-      if (dw < 0.4 || dw > 1.3) continue;
+      if (dw < 0.4 || dw > 1.7) continue;  // 0.8 us pulses widen at strong SNR (low threshold)
       const double dt = double(q.s - r.s);
       if (std::fabs(dt + 3.5 * us_) < tol) ev.p1_db = 20 * std::log10(peak_env(q) / lvl);
       if (std::fabs(dt + 1.5 * us_) < tol) ev.p2_db = 20 * std::log10(peak_env(q) / lvl);
     }
-    if (ev.decoded || c_.report_undecoded) out.push_back(std::move(ev));
+    // the event belongs to this block if its P6 edge does; duplicates from the overlap are dropped
+    const double t = ev.p6_start;
+    const bool mine = (t >= double(bs) - double(margin) / 2 || b == 0) && (t < double(be) + double(margin) / 2 || final);
+    if (!mine || std::fabs(t - last_emitted_) < 4.0 * us_) continue;
+    ++n_p6_;
+    ev.sample = uint64_t(std::llround(std::max(0.0, ev.p6_start)));
+    if (ev.decoded || c_.report_undecoded) { last_emitted_ = t; out.push_back(std::move(ev)); }
   }
 }
 
@@ -211,7 +228,7 @@ Event Detector::demod(uint64_t s_abs, uint64_t e_abs) const {
       };
       const double in = power(end - 0.7 * us_, end - 0.2 * us_), out = power(end + 0.25 * us_, end + 0.75 * us_);
       if (in < 4.0 * out) continue;            // signal must stop near the expected end (> 6 dB step)
-      if (e > end + 0.45 * us_) continue;      // and the detected pulse must not run on well past it
+      if (e > end + 0.8 * us_) continue;       // and must not run on well past it (low threshold: smeared tail)
     }
     Uplink u = parse_uplink(bits.data(), bits.size());
     if (!u.valid) continue;

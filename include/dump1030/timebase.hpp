@@ -23,7 +23,10 @@ class Timebase {
   Timebase(double fs, double window_s, double gap_us);   // host mode
   Timebase(double fs, int64_t start_ns);                 // fixed: t = start + sample/fs
   void observe(uint64_t sample_end, int64_t host_ns);
+  // Time of a sample. Each stretch between gaps keeps its own offset, so samples before a
+  // gap stay right after it is found. Ask once the sample is at least confirm_s() old.
   int64_t to_ns(double sample) const;
+  double confirm_s() const { return fixed_ ? 0.0 : confirm_s_; }
   std::vector<Gap> take_gaps();
   int64_t offset_ns() const { return base_ns_; }
   bool fixed() const { return fixed_; }
@@ -36,6 +39,7 @@ class Timebase {
   int64_t base_ns_ = 0;
   std::deque<std::pair<uint64_t, int64_t>> obs_;  // (sample_end, offset ns)
   std::vector<Gap> gaps_;
+  std::vector<std::pair<uint64_t, int64_t>> segments_;  // closed stretches: (first sample, offset ns)
 };
 
 }  // namespace d1030

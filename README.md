@@ -56,7 +56,7 @@ The AD9361 delivers 12-bit samples in int16, so the default `--format s16` is co
 
 ```json
 {"type":"uplink","t_us":1797789123456789.250,"sample":123456789,"fmt":"P6","bits":56,"uf":11,
- "hex":"589B000005DD7C","addr":"FFFFFF","allcall":true,"snr_db":18.6,"width_us":16.30,
+ "hex":"589B000005DD7C","addr":"FFFFFF","addr_verified":true,"allcall":true,"snr_db":18.6,"width_us":16.30,
  "cfo_hz":-1840,"conf":0.973,"votes":8,"p1_db":-0.4,"p2_db":-0.4,"pr":1,"si":35}
 {"type":"gap","sample":200000000,"lost_us":2048}
 {"type":"sync","sample":300000000,"host_us":...,"t_us":...}
@@ -64,6 +64,9 @@ The AD9361 delivers 12-bit samples in int16, so the default `--format s16` is co
 
 - `t_us` is the leading edge of P6, in µs since the epoch.
 - `p1_db` and `p2_db` give the P1/P2 level relative to P6.
+- `addr`: for UF11, the parity is checked against the all-call address and `addr_verified` is true. For every other format the address is only *recovered* from AP = CRC xor ap(addr): a bit error yields a different, plausible-looking address, and `addr_verified` is false. Cross-check with a 1090 MHz receiver, or with repetition, before trusting it.
+- Events are held for `--latency-s` (default 3 s), so that a sample gap found later still corrects their time. Use `--latency-s 0` to print them at once.
+- `gap` lines give the first sample after the loss. With typical USB jitter, the location is accurate to the run of late reads, a few tens of ms.
 - `--all` also prints P6 pulses that could not be decoded (`"decoded":false`).
 
 ## Generating test signals
@@ -94,6 +97,9 @@ The tests are written test-first, with a tiny built-in harness and no external f
 - the exact JSON and AVR output.
 
 ## Notes
+
+- The default `--threshold-db` is 8 dB above the median envelope. On a real capture, 12 dB lost about half the decodable interrogations, which were only 10–17 dB above the noise.
+- Mode A/C and intermode all-call interrogations (P1–P3[–P4]) are not decoded yet.
 
 - Use at least 8 Msps; 10 Msps is recommended. The chips are 0.25 µs long.
 - On a Raspberry Pi, decoding 10 Msps takes about 30 % of one core.

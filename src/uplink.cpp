@@ -68,6 +68,7 @@ std::vector<uint8_t> build_uplink(const UplinkSpec& s) {
 Uplink parse_uplink(const uint8_t* bits, size_t nbits) {
   Uplink u;
   u.nbits = int(nbits);
+  if (bits == nullptr || (nbits != 56 && nbits != 112)) return u;
   u.uf = (bits[0] && bits[1]) ? 24 : int(bits_value(bits, 0, 5));
   if (uplink_length(u.uf) != int(nbits)) return u;
   const size_t dn = nbits - 24;
@@ -77,6 +78,7 @@ Uplink parse_uplink(const uint8_t* bits, size_t nbits) {
   switch (u.uf) {
     case 11: {
       u.allcall = u.overlay == ap_mul(0xFFFFFF);
+      u.addr_verified = u.allcall;
       u.pr = int(bits_value(bits, 5, 4));
       int ic = int(bits_value(bits, 9, 4)), cl = int(bits_value(bits, 13, 3));
       if (cl == 0) u.ii = ic;

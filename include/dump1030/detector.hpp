@@ -15,7 +15,7 @@ using cf = std::complex<float>;
 
 struct DetectorConfig {
   double fs = 10e6;
-  double threshold_db = 12;     // pulse detection threshold above the median envelope
+  double threshold_db = 8;      // pulse detection threshold above the median envelope
   int min_votes = 3;            // timing offsets that must agree on the same message
   bool report_undecoded = false;
 };
@@ -60,6 +60,7 @@ class Detector {
   uint64_t base_ = 0;          // absolute index of buf_[0]
   uint64_t next_block_ = 0;
   double noise_ = 0;
+  double last_emitted_ = -1e18;  // p6_start of the last event emitted (dedup across block overlaps)
   uint64_t n_p6_ = 0;
 };
 

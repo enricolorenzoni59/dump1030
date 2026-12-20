@@ -23,6 +23,7 @@ struct Uplink {
   int nbits = 0;
   uint32_t ap = 0, overlay = 0, address = 0;
   bool allcall = false;
+  bool addr_verified = false;  // true only when parity was checked against a known address (UF11 all-call)
   int pr = -1, ii = -1, si = -1;   // interrogator identity (UF11 IC/CL, or IIS / SIS of UF4/5/20/21)
   int pc = -1, rr = -1, di = -1, sd = -1;
   int rl = -1, aq = -1, ds = -1;

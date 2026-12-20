@@ -43,6 +43,9 @@ if(BUILD_TESTING)
     COMMAND ${CMAKE_COMMAND}
       -DIQGEN=$<TARGET_FILE:iqgen> -DDUMP=$<TARGET_FILE:dump1030>
       -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_roundtrip.cmake)
+  add_test(NAME cli_badargs
+    COMMAND ${CMAKE_COMMAND} -DDUMP=$<TARGET_FILE:dump1030>
+      -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_badargs.cmake)
 endif()
 
 install(TARGETS dump1030 iqgen RUNTIME DESTINATION bin)

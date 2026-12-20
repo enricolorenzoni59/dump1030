@@ -134,6 +134,17 @@ dump1030 cannot see the receiver settings, so put them in `--note`. Keep the hea
 - Use at least 8 Msps; 10 Msps is recommended. The chips are 0.25 µs long.
 - On a Raspberry Pi, decoding 10 Msps takes about 30 % of one core.
 
+## Real-signal regression tests
+
+The public tests use only synthetic IQ. Real captures live in [dump1030-captures](https://github.com/enricolorenzoni59/dump1030-captures):
+- 1030 MHz off the air in northern Italy;
+- an AntSDR E200 TX→RX loopback.
+
+```sh
+git clone https://github.com/enricolorenzoni59/dump1030-captures
+dump1030-captures/validate.py --dump build/dump1030
+```
+
 ## Acknowledgements
 
 Thanks to [MicroPhase / AntSDR](https://github.com/MicroPhase/antsdr_uhd) for providing a beautiful AntSDR E200, and to [Airspy](https://airspy.com/) for the Airspy R2. All real-signal development and validation of dump1030 was done on these two receivers.

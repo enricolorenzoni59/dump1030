@@ -102,7 +102,12 @@ void Detector::process_block(uint64_t b, bool final, std::vector<Event>& out) {
     std::nth_element(s.begin(), s.begin() + long(s.size() / 10), s.end());
     noise_ = std::max(1e-9, double(s[s.size() / 10]) * 2.56);  // Rayleigh: median / 10th percentile = 2.56
   }
-  const float thr = float(noise_ * std::pow(10.0, c_.threshold_db / 20.0));
+  // A noiseless block (synthetic data, digital loopback) has a ~zero median: the threshold would
+  // sit in the filter ringing and merge everything. Only then (median > 80 dB under the peak, which
+  // no real ADC gives) put the floor 40 dB under the peak.
+  const double peak = double(*std::max_element(env.begin(), env.end()));
+  const double noise_used = noise_ < peak * 1e-4 ? peak * 1e-2 : noise_;
+  const float thr = float(noise_used * std::pow(10.0, c_.threshold_db / 20.0));
   // runs above threshold, merging short dips (phase reversals)
   std::vector<Run> runs;
   // Bridge the short envelope dips at DPSK phase reversals, but only inside a run that is already
@@ -136,20 +141,50 @@ void Detector::process_block(uint64_t b, bool final, std::vector<Event>& out) {
     const uint64_t margin = uint64_t(2.0 * us_);
     if (s_abs + margin < bs || s_abs >= be + margin) continue;
     const double w = double(r.e - r.s) / us_;
-    if (!((w > 14.5 && w < 19.0) || (w > 28.5 && w < 33.0))) continue;
-    Event ev = demod(s_abs, r0 + uint64_t(r.e));
-    ev.width_us = ev.decoded ? (double(r0 + uint64_t(r.e)) - ev.p6_start) / us_ : w;
-    const double lvl = median_env(r);
-    ev.snr_db = 20 * std::log10(lvl / std::max(noise_, 1e-9));
+    const bool nominal = (w > 14.5 && w < 19.0) || (w > 28.5 && w < 33.0);
+    // A P6 followed by other signal (another pulse, a carrier tail) gives a longer run: try it
+    // as a 56- then a 112-bit P6 with the nominal end, but only behind a P1/P2 preamble.
+    const bool longer = !nominal && w >= 19.0 && w < 150.0;
+    if (!nominal && !longer) continue;
     // P1 at -3.5 us, P2 at -1.5 us from the P6 leading edge
     const double tol = 0.3 * us_;
+    const Run* p1 = nullptr; const Run* p2 = nullptr;
+    bool p2_merged = false;  // run starts with P2 (P1 2.0 us before it, no separate P2)
     for (const auto& q : runs) {
       const double dw = double(q.e - q.s) / us_;
       if (dw < 0.4 || dw > 1.7) continue;  // 0.8 us pulses widen at strong SNR (low threshold)
       const double dt = double(q.s - r.s);
-      if (std::fabs(dt + 3.5 * us_) < tol) ev.p1_db = 20 * std::log10(peak_env(q) / lvl);
-      if (std::fabs(dt + 1.5 * us_) < tol) ev.p2_db = 20 * std::log10(peak_env(q) / lvl);
+      if (std::fabs(dt + 3.5 * us_) < tol) p1 = &q;
+      if (std::fabs(dt + 1.5 * us_) < tol) p2 = &q;
+      if (std::fabs(dt + 2.0 * us_) < tol) { p1 = &q; p2_merged = true; }
     }
+    if (p2_merged && p2) p2_merged = false;
+    if (longer && !(p1 && (p2 || p2_merged))) continue;
+    Run rr = r;
+    Event ev;
+    if (nominal) ev = demod(s_abs, r0 + uint64_t(r.e));
+    // Not decoded as measured (or too long to be a P6): behind a preamble, try the nominal P6
+    // lengths. A 56-bit P6 plus a tail can measure like a 112-bit one.
+    if (!nominal || (!ev.decoded && p1 && (p2 || p2_merged))) {
+      Event first = ev;
+      const double lead = p2_merged ? 1.5 : 0.0;  // P2 + gap in front of the P6
+      for (double len_us : {16.6, 30.6}) {
+        if (lead + len_us > w + 0.5) break;
+        rr.e = r.s + long(std::lround((lead + len_us) * us_));
+        ev = demod(s_abs, r0 + uint64_t(rr.e));
+        if (ev.decoded) break;
+      }
+      if (!ev.decoded) {
+        if (!nominal) continue;  // only decoded P6s are reported from longer runs
+        ev = first;
+        rr = r;
+      }
+    }
+    ev.width_us = ev.decoded ? (double(r0 + uint64_t(rr.e)) - ev.p6_start) / us_ : w;
+    const double lvl = median_env(rr);
+    ev.snr_db = 20 * std::log10(lvl / std::max(noise_used, 1e-9));
+    if (p1 && !p2_merged) ev.p1_db = 20 * std::log10(peak_env(*p1) / lvl);
+    if (p2) ev.p2_db = 20 * std::log10(peak_env(*p2) / lvl);
     // the event belongs to this block if its P6 edge does; duplicates from the overlap are dropped
     const double t = ev.p6_start;
     const bool mine = (t >= double(bs) - double(margin) / 2 || b == 0) && (t < double(be) + double(margin) / 2 || final);
@@ -231,6 +266,22 @@ Event Detector::demod(uint64_t s_abs, uint64_t e_abs) const {
       const double in = power(end - 0.7 * us_, end - 0.2 * us_), out = power(end + 0.25 * us_, end + 0.75 * us_);
       if (in < 4.0 * out) continue;            // signal must stop near the expected end (> 6 dB step)
       if (e > end + 0.8 * us_) continue;       // and must not run on well past it (low threshold: smeared tail)
+      // A long P6 keeps its level where a short one ends. If the power drops there, this is a
+      // 56-bit P6 followed by something else, read with a timing slip: not a 112-bit message.
+      // A P6 holds its level from edge to end. A slipped reading of a short P6 followed by a
+      // weaker tail sees a step inside the would-be P6: reject when any 1 us window inside it
+      // falls 6 dB under the median window (phase-reversal dips average out over 1 us).
+      {
+        std::vector<double> wp;
+        for (double a0 = t0 - 1.25 * us_; a0 + 1.0 * us_ <= end - 0.5 * us_; a0 += 0.5 * us_)
+          wp.push_back(power(a0, a0 + 1.0 * us_));
+        if (wp.size() >= 4) {
+          std::vector<double> sorted = wp;
+          std::nth_element(sorted.begin(), sorted.begin() + long(sorted.size() / 2), sorted.end());
+          const double med = sorted[sorted.size() / 2];
+          if (*std::min_element(wp.begin(), wp.end()) < 0.25 * med) continue;
+        }
+      }
     }
     Uplink u = parse_uplink(bits.data(), bits.size());
     if (!u.valid) continue;

@@ -62,7 +62,7 @@ TEST(decodes_across_rates_offsets_and_cfo) {
 }
 
 TEST(decodes_long_112_bit_interrogation) {
-  SynthConfig c; c.duration_us = 150; c.noise_rms = 20;
+  SynthConfig c; c.duration_us = 150; c.noise_rms = 120;
   UplinkSpec s; s.uf = 20; s.address = 0x710102; s.di = 1; s.iis = 2; s.ma = {0xA, 0xB, 0xC, 0xD, 0xE, 0xF, 0x1};
   auto ev = run(synthesize(c, {burst(40, s)}), c.fs);
   CHECK_EQ(ev.size(), size_t(1));
@@ -153,4 +153,66 @@ TEST(no_four_chip_slip_on_uf4) {
     if (ev.size() != 1 || ev[0].msg.uf != 4 || ev[0].msg.address != s.address) ++bad;
   }
   CHECK_EQ(bad, 0);
+}
+
+// A noiseless signal (synthetic, or a very clean loopback) has a zero median envelope: the
+// threshold must not collapse to zero and merge everything into one pulse.
+TEST(noiseless_signal_decodes) {
+  SynthConfig c; c.duration_us = 400; c.noise_rms = 0;
+  auto ev = run(synthesize(c, {burst(50, allcall_si35(), 8000), burst(200, allcall_si35(), 8000)}), c.fs);
+  CHECK_EQ(ev.size(), size_t(2));
+  for (auto& e : ev) CHECK(e.decoded);
+}
+
+// Seen on an AntSDR E200 TX->RX loopback: every P6 was followed by ~8 us of carrier at -13 dB,
+// so the pulse looked 25-50 us long and was dropped. In the air the same happens when another
+// signal (DME, a second interrogation) follows the P6. With P1/P2 in place, decode it anyway.
+TEST(p6_followed_by_other_signal_still_decodes) {
+  int ok = 0, total = 0;
+  for (int uf : {11, 4, 20}) {
+    for (double tail_us : {8.0, 14.0, 20.0, 35.0}) {  // 14: a 56-bit P6 + tail looks like a 112-bit one
+      SynthConfig c; c.duration_us = 200; c.noise_rms = 15; c.seed = uint32_t(uf * 100 + int(tail_us));
+      UplinkSpec s; s.uf = uf;
+      if (uf == 11) { s.pr = 1; s.si = 35; } else { s.address = 0x4D2258; s.di = 3; s.sis = 35; }
+      auto bits = build_uplink(s);
+      auto z = synthesize(c, {burst(40, s, 2000)});
+      const double p6_end_us = 40 + 3.5 + 0.25 * double(bits.size()) + 2.25;
+      for (long i = long(p6_end_us * 10); i < long((p6_end_us + tail_us) * 10) && i < long(z.size()); ++i)
+        z[size_t(i)] += cf(300.0f, 150.0f);  // ~ -15 dB carrier right after the P6
+      auto ev = run(z, c.fs);
+      ++total;
+      if (ev.size() == 1 && ev[0].decoded && bits_equal(ev[0].bits, bits) && std::fabs(ev[0].p6_start / 10 - 43.5) < 0.1) ++ok;
+    }
+  }
+  CHECK_EQ(ok, total);
+}
+
+// ...but a long pulse without P1/P2 in front is not forced into a decode.
+TEST(long_pulse_without_preamble_is_not_forced) {
+  SynthConfig c; c.duration_us = 200; c.noise_rms = 15; c.seed = 77;
+  UplinkSpec s; s.uf = 4; s.address = 0x4D2258; s.di = 3; s.sis = 35;
+  Burst b = burst(40, s, 2000); b.preamble = false;
+  auto z = synthesize(c, {b});
+  for (long i = 600; i < 900; ++i) z[size_t(i)] += cf(300.0f, 150.0f);
+  CHECK_EQ(run(z, c.fs).size(), size_t(0));
+}
+
+// A 56-bit P6 followed by a tail must never come out as a (wrong) 112-bit message: the clear
+// power drop at the 56-bit end rules the long format out. (Seen live on the E200 loopback.)
+TEST(short_p6_with_tail_never_decodes_as_long) {
+  int wrong = 0, right = 0;
+  for (int seed = 1; seed <= 300; ++seed) {
+    SynthConfig c; c.duration_us = 150; c.noise_rms = 120; c.seed = uint32_t(seed);
+    UplinkSpec s; s.uf = 0; s.address = 0x471F66; s.rl = 1; s.aq = 1;
+    auto bits = build_uplink(s);
+    auto z = synthesize(c, {burst(40, s, 1000)});
+    for (long i = 597; i < 597 + 80 + seed % 120; ++i) z[size_t(i)] += cf(180.0f, 90.0f);
+    for (auto& e : run(z, c.fs)) {
+      if (e.decoded && bits_equal(e.bits, bits)) ++right;
+      else if (e.decoded) ++wrong;
+    }
+  }
+  std::fprintf(stderr, "  right %d wrong %d of 300\n", right, wrong);
+  CHECK_EQ(wrong, 0);
+  CHECK(right >= 290);
 }

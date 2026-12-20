@@ -96,6 +96,25 @@ The tests are written test-first, with a tiny built-in harness and no external f
 - the timebase with simulated USB jitter and dropped samples;
 - the exact JSON and AVR output.
 
+## Self-describing runs
+
+At start, dump1030 writes a header to stderr. stdout carries only JSONL (or AVR).
+
+```
+# dump1030 0.1.0 (commit 1a2b3c4d5e6f, 2026-12-20T23:37:51+01:00)
+# author: Enrico Lorenzoni, license GPL-3.0-or-later
+# build: Release, gcc 12.2.0, Linux aarch64
+# started: 2026-12-20T22:40:00Z (host clock 1797806400123456.789 us)
+# command: dump1030 --note 'airspy_rx -g 16, R2 unfiltered, 1090 antenna'
+# input: stdin, format s16, rate 10000000 Hz
+# detector: threshold_db 8, min_votes 3, report_undecoded no
+# timebase: host clock (system_clock), window_s 10, gap_us 1000, latency_s 3
+# output: JSONL, sync every 10 s
+# note: airspy_rx -g 16, R2 unfiltered, 1090 antenna
+```
+
+dump1030 cannot see the receiver settings, so put them in `--note`. Keep the header with a shared capture: `dump1030 ... > uplink.jsonl 2> uplink.header`. `--quiet` suppresses the header, and `--version` prints the version and commit.
+
 ## Notes
 
 - The default `--threshold-db` is 8 dB above the median envelope. On a real capture, 12 dB lost about half the decodable interrogations, which were only 10–17 dB above the noise.
@@ -103,3 +122,11 @@ The tests are written test-first, with a tiny built-in harness and no external f
 
 - Use at least 8 Msps; 10 Msps is recommended. The chips are 0.25 µs long.
 - On a Raspberry Pi, decoding 10 Msps takes about 30 % of one core.
+
+## License
+
+Copyright (C) 2026 Enrico Lorenzoni.
+
+dump1030 is free software. You can redistribute and/or modify it under the terms of the GNU General Public License, as published by the Free Software Foundation, either version 3 of the License or (at your option) any later version. See [LICENSE](LICENSE).
+
+If you need terms other than the GPL, for example to embed dump1030 in a closed-source product, contact the author.

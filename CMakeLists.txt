@@ -21,8 +21,19 @@ add_library(dump1030core STATIC
   src/output.cpp)
 target_include_directories(dump1030core PUBLIC include)
 
+# git commit baked into the binary, refreshed at every build
+set(GEN_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated)
+add_custom_target(gitversion
+  COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_CURRENT_SOURCE_DIR} -DOUT=${GEN_DIR}/dump1030_version.hpp
+          -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/gitversion.cmake
+  BYPRODUCTS ${GEN_DIR}/dump1030_version.hpp)
+
 add_executable(dump1030 src/main.cpp)
 target_link_libraries(dump1030 PRIVATE dump1030core)
+add_dependencies(dump1030 gitversion)
+target_include_directories(dump1030 PRIVATE ${GEN_DIR})
+target_compile_definitions(dump1030 PRIVATE DUMP1030_VERSION="${PROJECT_VERSION}"
+                                            DUMP1030_BUILD_TYPE="${CMAKE_BUILD_TYPE}")
 
 add_executable(iqgen tools/iqgen.cpp)
 target_link_libraries(iqgen PRIVATE dump1030core)
@@ -43,6 +54,10 @@ if(BUILD_TESTING)
     COMMAND ${CMAKE_COMMAND}
       -DIQGEN=$<TARGET_FILE:iqgen> -DDUMP=$<TARGET_FILE:dump1030>
       -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_roundtrip.cmake)
+  add_test(NAME cli_info
+    COMMAND ${CMAKE_COMMAND}
+      -DIQGEN=$<TARGET_FILE:iqgen> -DDUMP=$<TARGET_FILE:dump1030>
+      -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_info.cmake)
   add_test(NAME cli_badargs
     COMMAND ${CMAKE_COMMAND} -DDUMP=$<TARGET_FILE:dump1030>
       -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_badargs.cmake)

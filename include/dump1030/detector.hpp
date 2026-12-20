@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Enrico Lorenzoni
 // Streaming pulse detector and P6 DPSK demodulator.
 #pragma once
 #include <complex>

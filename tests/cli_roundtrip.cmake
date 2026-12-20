@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Enrico Lorenzoni
 # iqgen | dump1030 end-to-end: three interrogations in, three JSON lines out.
 execute_process(
   COMMAND ${IQGEN} --rate 10e6 --duration-us 400 --noise 20 --seed 2

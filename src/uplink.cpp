@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Enrico Lorenzoni
 #include "dump1030/uplink.hpp"
 
 #include "dump1030/crc.hpp"

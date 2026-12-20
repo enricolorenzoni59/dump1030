@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Enrico Lorenzoni
 // Synthetic 1030 MHz Mode S interrogations (P1, P2, P6 DPSK, optional P5) for tests and iqgen.
 #pragma once
 #include <complex>

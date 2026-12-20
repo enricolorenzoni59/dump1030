@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Enrico Lorenzoni
 // Mode S uplink formats (UF0/4/5/11/16/20/21/24): build and parse.
 #pragma once
 #include <cstddef>

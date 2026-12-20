@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Enrico Lorenzoni
 // iqgen: synthesize 1030 MHz Mode S interrogations as raw IQ for tests.
 //   iqgen --rate 10e6 --duration-us 400 --event t_us=50,uf=11,pr=1,si=35 | dump1030 --start-us 0
 #include <cmath>

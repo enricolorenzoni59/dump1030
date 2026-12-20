@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Enrico Lorenzoni
 // Maps the sample counter to UTC nanoseconds.
 //
 // Host mode: each read of samples is stamped with the host clock when it arrives,

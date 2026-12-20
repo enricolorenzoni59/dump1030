@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Enrico Lorenzoni
 // dump1030: decode Mode S interrogations (1030 MHz) from raw IQ on stdin.
 //   airspy_rx -f 1030 -a 10000000 -t 2 -r /dev/stdout | dump1030 > uplink.jsonl
 #include <cerrno>
@@ -14,12 +16,24 @@
 #include "dump1030/detector.hpp"
 #include "dump1030/output.hpp"
 #include "dump1030/timebase.hpp"
+#include "dump1030_version.hpp"
+
+#include <ctime>
+#include <sys/utsname.h>
 
 using namespace d1030;
 
 namespace {
-void usage() {
-  std::fprintf(stderr,
+constexpr const char* kAuthor = "Enrico Lorenzoni";
+
+std::string version_line() {
+  return std::string("dump1030 ") + DUMP1030_VERSION + " (commit " + DUMP1030_GIT_COMMIT + ", " + DUMP1030_GIT_DATE + ")";
+}
+
+void usage(FILE* f) {
+  std::fprintf(f, "%s\nby %s\nMode S interrogation (1030 MHz) decoder: raw IQ in, JSONL out.\n"
+                  "License GPL-3.0-or-later: free software, no warranty. See LICENSE.\n\n", version_line().c_str(), kAuthor);
+  std::fprintf(f,
                "usage: dump1030 [options] < iq\n"
                "  --rate HZ            sample rate (default 10e6; >= 8e6 needed for 4 Mchip/s DPSK)\n"
                "  --format s16|f32|s8  input samples: interleaved int16 (airspy_rx -t 2), float32 (-t 0), int8 (hackrf)\n"
@@ -34,7 +48,13 @@ void usage() {
                "  --sync-s S           emit a sync line every S seconds (default 10, 0 = off)\n"
                "  --latency-s S        hold events S seconds so a gap found later still fixes their time\n"
                "                       (default: the gap confirmation time, 3 s; 0 = print at once)\n"
-               "  --stats              summary on stderr at exit\n");
+               "  --stats              summary on stderr at exit\n"
+               "  --note TEXT          free text copied into the header (receiver, gain, antenna, command...)\n"
+               "  --quiet              no header on stderr\n"
+               "  --version            print version and commit\n"
+               "  -h, --help           this help\n"
+               "\nAt start a header on stderr records version, commit, build, command line and every\n"
+               "effective parameter, so a shared capture can be reproduced. stdout carries only JSONL.\n");
 }
 // Strict number parsing: the whole argument must be a finite number inside [lo, hi].
 double num(const char* opt, const char* v, double lo, double hi) {
@@ -56,12 +76,13 @@ int64_t now_ns() {
 int main(int argc, char** argv) {
   DetectorConfig dc;
   std::string fmt = "s16", input;
-  bool avr = false, stats = false, fixed = false;
+  bool avr = false, stats = false, fixed = false, quiet = false;
+  std::string note;
   double start_us = 0, window_s = 10, gap_us = 1000, sync_s = 10, latency_s = -1;
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     auto val = [&]() -> const char* {
-      if (i + 1 >= argc) { usage(); std::exit(2); }
+      if (i + 1 >= argc) { usage(stderr); std::exit(2); }
       return argv[++i];
     };
     if (a == "--rate") dc.fs = num("--rate", val(), 2e6, 100e6);
@@ -77,8 +98,11 @@ int main(int argc, char** argv) {
     else if (a == "--sync-s") sync_s = num("--sync-s", val(), 0, 86400);
     else if (a == "--latency-s") latency_s = num("--latency-s", val(), 0, 60);
     else if (a == "--stats") stats = true;
-    else if (a == "-h" || a == "--help") { usage(); return 0; }
-    else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); usage(); return 2; }
+    else if (a == "-h" || a == "--help") { usage(stdout); return 0; }
+    else if (a == "--version") { std::printf("%s\n", version_line().c_str()); return 0; }
+    else if (a == "--note") note = val();
+    else if (a == "--quiet") quiet = true;
+    else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); usage(stderr); return 2; }
   }
   size_t bps;
   if (fmt == "s16") bps = 4;
@@ -87,6 +111,45 @@ int main(int argc, char** argv) {
   else { std::fprintf(stderr, "dump1030: bad --format '%s' (s16, f32 or s8)\n", fmt.c_str()); return 2; }
   if (dc.fs < 8e6) std::fprintf(stderr, "warning: rate %.0f is below 8 Msps, DPSK chips may not be resolved\n", dc.fs);
 
+  if (latency_s < 0) latency_s = fixed ? 0.0 : 3.0;
+  if (!quiet) {
+    auto q = [](const std::string& a) {
+      if (a.find_first_of(" \t'\"$\\") == std::string::npos && !a.empty()) return a;
+      std::string r = "'";
+      for (char ch : a) r += ch == '\'' ? std::string("'\\''") : std::string(1, ch);
+      return r + "'";
+    };
+    std::string cmd;
+    for (int i = 0; i < argc; ++i) cmd += (i ? " " : "") + q(argv[i]);
+    const std::time_t now = std::time(nullptr);
+    char ts[32];
+    std::strftime(ts, sizeof ts, "%Y-%m-%dT%H:%M:%SZ", std::gmtime(&now));
+    struct utsname un{};
+    uname(&un);
+    std::string compiler =
+#if defined(__clang__)
+        std::string("clang ") + __clang_version__;
+#elif defined(__GNUC__)
+        std::string("gcc ") + __VERSION__;
+#else
+        "unknown";
+#endif
+    FILE* e = stderr;
+    std::fprintf(e, "# %s\n", version_line().c_str());
+    std::fprintf(e, "# author: %s, license GPL-3.0-or-later\n", kAuthor);
+    std::fprintf(e, "# build: %s, %s, %s %s\n", DUMP1030_BUILD_TYPE, compiler.c_str(), un.sysname, un.machine);
+    std::fprintf(e, "# started: %s (host clock %s us)\n", ts, format_ns_as_us(now_ns()).c_str());
+    std::fprintf(e, "# command: %s\n", cmd.c_str());
+    std::fprintf(e, "# input: %s, format %s, rate %.0f Hz\n", input.empty() ? "stdin" : input.c_str(), fmt.c_str(), dc.fs);
+    std::fprintf(e, "# detector: threshold_db %g, min_votes %d, report_undecoded %s\n", dc.threshold_db, dc.min_votes,
+                 dc.report_undecoded ? "yes" : "no");
+    if (fixed) std::fprintf(e, "# timebase: fixed, start_us %.3f\n", start_us);
+    else std::fprintf(e, "# timebase: host clock (system_clock), window_s %g, gap_us %g, latency_s %g\n", window_s, gap_us, latency_s);
+    if (avr || fixed || sync_s <= 0) std::fprintf(e, "# output: %s\n", avr ? "AVR" : "JSONL");
+    else std::fprintf(e, "# output: JSONL, sync every %g s\n", sync_s);
+    if (!note.empty()) std::fprintf(e, "# note: %s\n", note.c_str());
+    std::fflush(e);
+  }
   FILE* in = stdin;
   if (!input.empty() && !(in = std::fopen(input.c_str(), "rb"))) { std::perror(input.c_str()); return 1; }
   Timebase tb = fixed ? Timebase(dc.fs, int64_t(std::llround(start_us * 1e3))) : Timebase(dc.fs, window_s, gap_us);
@@ -98,7 +161,6 @@ int main(int argc, char** argv) {
   uint64_t total = 0, next_sync = 0;
   std::map<int, uint64_t> by_uf;
   uint64_t decoded = 0;
-  if (latency_s < 0) latency_s = tb.confirm_s();
   const uint64_t hold = uint64_t(latency_s * dc.fs);
   std::deque<Event> pending;
   auto print = [&](const Event& e) {
@@ -161,7 +223,7 @@ int main(int argc, char** argv) {
   det.flush(ev);
   emit(ev);
   drain(true);
-  if (stats) {
+  if (stats && !quiet) {
     std::fprintf(stderr, "dump1030: %.1f s of samples, %llu P6 pulses, %llu decoded", double(total) / dc.fs,
                  (unsigned long long)det.pulses_p6(), (unsigned long long)decoded);
     for (const auto& kv : by_uf) std::fprintf(stderr, ", UF%d=%llu", kv.first, (unsigned long long)kv.second);

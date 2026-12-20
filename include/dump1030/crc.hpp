@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Enrico Lorenzoni
 // Mode S CRC and uplink address/parity (AP) helpers.
 #pragma once
 #include <cstddef>

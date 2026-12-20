@@ -331,9 +331,11 @@ Event Detector::demod(uint64_t s_abs, uint64_t e_abs) const {
       if (e > end + 0.8 * us_) continue;       // and must not run on well past it (low threshold: smeared tail)
       // A long P6 keeps its level where a short one ends. If the power drops there, this is a
       // 56-bit P6 followed by something else, read with a timing slip: not a 112-bit message.
-      // A P6 holds its level from edge to end. A slipped reading of a short P6 followed by a
-      // weaker tail sees a step inside the would-be P6: reject when any 1 us window inside it
-      // falls 6 dB under the median window (phase-reversal dips average out over 1 us).
+      // A P6 roughly holds its level from edge to end. A slipped reading of a short P6 followed
+      // by a weaker tail sees a deep step inside the would-be P6: reject when any 1 us window
+      // falls 9 dB under the median window. Real P6s can fade by ~6.6 dB along the pulse (seen
+      // off the air, UF0), and phase-reversal dips average out over 1 us; the E200 loopback
+      // tail that caused slipped reads was 13 dB down.
       {
         std::vector<double> wp;
         for (double a0 = t0 - 1.25 * us_; a0 + 1.0 * us_ <= end - 0.5 * us_; a0 += 0.5 * us_)
@@ -342,7 +344,7 @@ Event Detector::demod(uint64_t s_abs, uint64_t e_abs) const {
           std::vector<double> sorted = wp;
           std::nth_element(sorted.begin(), sorted.begin() + long(sorted.size() / 2), sorted.end());
           const double med = sorted[sorted.size() / 2];
-          if (*std::min_element(wp.begin(), wp.end()) < 0.25 * med) continue;
+          if (*std::min_element(wp.begin(), wp.end()) < 0.125 * med) continue;
         }
       }
     }

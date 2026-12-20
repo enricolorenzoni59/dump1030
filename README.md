@@ -28,7 +28,18 @@ airspy_rx -f 1030 -a 10000000 -t 2 -g 16 -r /dev/stdout | build/dump1030 > uplin
 
 `-t 2` gives int16 IQ. Choose the receiver with `-s <serial>`.
 
-### AD9361 / AD936x over libiio 1.0 (ADALM-Pluto, AntSDR E200, …)
+### AntSDR E200 (and other AD936x boards: ADALM-Pluto, …)
+
+`scripts/run-e200.sh` configures the AD9361 over libiio: RX LO 1030 MHz, 10 Msps, 8 MHz RF bandwidth, manual gain 60 dB. It reads back what the board applied, writes that into the dump1030 header via `--note`, and streams the samples into dump1030:
+
+```sh
+scripts/run-e200.sh --stats > uplink.jsonl 2> uplink.header
+URI=ip:192.168.2.1 GAIN=50 scripts/run-e200.sh      # other board or gain; GAIN=slow_attack for AGC
+```
+
+The settings are environment variables: `URI FREQ RATE BW GAIN PORT BUF DUMP`, documented at the top of the script. Any argument is passed on to dump1030. The script works with libiio 1.0 (`iio_rwdev`) and falls back to 0.x (`iio_readdev`). The E200 runs the firmware at [enricolorenzoni59/antsdr-e200-fw](https://github.com/enricolorenzoni59/antsdr-e200-fw).
+
+The same steps by hand, with libiio 1.0:
 
 ```sh
 U=ip:192.168.1.10          # or ip:pluto.local, usb:
@@ -122,6 +133,10 @@ dump1030 cannot see the receiver settings, so put them in `--note`. Keep the hea
 
 - Use at least 8 Msps; 10 Msps is recommended. The chips are 0.25 µs long.
 - On a Raspberry Pi, decoding 10 Msps takes about 30 % of one core.
+
+## Acknowledgements
+
+Thanks to [MicroPhase / AntSDR](https://github.com/MicroPhase/antsdr_uhd) for providing a beautiful AntSDR E200, and to [Airspy](https://airspy.com/) for the Airspy R2. All real-signal development and validation of dump1030 was done on these two receivers.
 
 ## License
 

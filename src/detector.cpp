@@ -1,0 +1,241 @@
+#include "dump1030/detector.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <map>
+
+namespace d1030 {
+
+namespace {
+constexpr double kPi = 3.14159265358979323846;
+
+cf interp(const std::vector<cf>& z, double t) {
+  if (t < 0) t = 0;
+  size_t i = size_t(t);
+  if (i + 1 >= z.size()) return z.back();
+  float f = float(t - double(i));
+  return z[i] * (1.0f - f) + z[i + 1] * f;
+}
+
+struct Run { long s, e; };
+}  // namespace
+
+Detector::Detector(const DetectorConfig& c) : c_(c), us_(c.fs / 1e6) {
+  block_ = size_t(1) << 16;
+  head_ = size_t(std::ceil(8.0 * us_));
+  tail_ = size_t(std::ceil(40.0 * us_));
+  smooth_ = std::max(2, int(std::lround(0.3 * us_)));
+  // Receive filter for demodulation: windowed sinc, cutoff 4.5 MHz (or below Nyquist).
+  const double cutoff = std::min(4.5e6, 0.45 * c.fs);
+  const int half = std::max(3, int(std::lround(1.5 * us_)));
+  double sum = 0;
+  for (int k = -half; k <= half; ++k) {
+    double x = 2 * cutoff / c.fs * k;
+    double s = k == 0 ? 1.0 : std::sin(kPi * x) / (kPi * x);
+    double w = 0.54 + 0.46 * std::cos(kPi * k / (half + 1));
+    taps_.push_back(float(s * w));
+    sum += s * w;
+  }
+  for (auto& v : taps_) v = float(v / sum);
+}
+
+void Detector::push(const cf* z, size_t n, std::vector<Event>& out) {
+  buf_.insert(buf_.end(), z, z + n);
+  while (base_ + buf_.size() >= (next_block_ + 1) * block_ + tail_) {
+    process_block(next_block_, false, out);
+    ++next_block_;
+    // keep look-back samples for the next block
+    uint64_t keep_from = next_block_ * block_ - std::min<uint64_t>(next_block_ * block_, head_ + size_t(smooth_));
+    if (keep_from > base_) {
+      buf_.erase(buf_.begin(), buf_.begin() + long(keep_from - base_));
+      base_ = keep_from;
+    }
+  }
+}
+
+void Detector::flush(std::vector<Event>& out) {
+  while (next_block_ * block_ < base_ + buf_.size()) {
+    process_block(next_block_, true, out);
+    ++next_block_;
+  }
+}
+
+void Detector::process_block(uint64_t b, bool final, std::vector<Event>& out) {
+  const uint64_t bs = b * block_, end_abs = base_ + buf_.size();
+  const uint64_t be = std::min(bs + block_, end_abs);
+  const uint64_t r0 = bs > base_ + head_ ? bs - head_ : base_;
+  const uint64_t r1 = std::min(end_abs, be + tail_);
+  if (be <= bs) return;
+  (void)final;
+  // smoothed envelope over [r0, r1)
+  const size_t n = size_t(r1 - r0), off = size_t(r0 - base_);
+  std::vector<float> env(n);
+  {
+    double acc = 0;
+    std::vector<float> mag(n);
+    for (size_t i = 0; i < n; ++i) mag[i] = std::abs(buf_[off + i]);
+    const size_t L = size_t(smooth_);
+    for (size_t i = 0; i < n; ++i) {
+      acc += mag[i];
+      if (i >= L) acc -= mag[i - L];
+      size_t cnt = std::min(i + 1, L);
+      // centred moving average
+      size_t j = i >= L / 2 ? i - L / 2 : 0;
+      env[j] = float(acc / double(cnt));
+    }
+  }
+  // noise: median envelope of this block (deterministic per block, independent of chunking)
+  {
+    std::vector<float> s;
+    for (uint64_t a = bs; a < be; a += 3) s.push_back(env[size_t(a - r0)]);
+    std::nth_element(s.begin(), s.begin() + long(s.size() / 2), s.end());
+    noise_ = s[s.size() / 2];
+  }
+  const float thr = float(noise_ * std::pow(10.0, c_.threshold_db / 20.0));
+  // runs above threshold, merging short dips (phase reversals)
+  std::vector<Run> runs;
+  // Bridge the short envelope dips at DPSK phase reversals, but only inside a run that is already
+  // >= 1.2 us long (P6 holds a constant phase for 1.25 us before the SPR); P1/P2 last 0.8 us and are
+  // followed by a 0.7 us gap, so a P2 is never joined to the P6 that follows it.
+  const long merge_short = std::max(1L, std::lround(0.2 * us_)), merge = std::lround(0.35 * us_),
+             min_run_to_merge = std::lround(1.2 * us_);
+  long cur_s = -1, last_on = -1;
+  for (size_t i = 0; i < n; ++i) {
+    if (env[i] > thr) {
+      if (cur_s < 0) cur_s = long(i);
+      else if (long(i) - last_on > merge_short &&
+               (long(i) - last_on > merge || last_on + 1 - cur_s < min_run_to_merge)) {
+        runs.push_back({cur_s, last_on + 1});
+        cur_s = long(i);
+      }
+      last_on = long(i);
+    }
+  }
+  if (cur_s >= 0 && last_on + 1 < long(n)) runs.push_back({cur_s, last_on + 1});
+  auto peak_env = [&](const Run& r) { return double(*std::max_element(env.begin() + r.s, env.begin() + r.e)); };
+  auto median_env = [&](const Run& r) {
+    std::vector<float> v(env.begin() + r.s, env.begin() + r.e);
+    std::nth_element(v.begin(), v.begin() + long(v.size() / 2), v.end());
+    return double(v[v.size() / 2]);
+  };
+  for (const auto& r : runs) {
+    const uint64_t s_abs = r0 + uint64_t(r.s);
+    if (s_abs < bs || s_abs >= be) continue;
+    const double w = double(r.e - r.s) / us_;
+    if (!((w > 14.5 && w < 19.0) || (w > 28.5 && w < 33.0))) continue;
+    ++n_p6_;
+    Event ev = demod(s_abs, r0 + uint64_t(r.e));
+    ev.width_us = ev.decoded ? (double(r0 + uint64_t(r.e)) - ev.p6_start) / us_ : w;
+    const double lvl = median_env(r);
+    ev.snr_db = 20 * std::log10(lvl / std::max(noise_, 1e-9));
+    // P1 at -3.5 us, P2 at -1.5 us from the P6 leading edge
+    const double tol = 0.3 * us_;
+    for (const auto& q : runs) {
+      const double dw = double(q.e - q.s) / us_;
+      if (dw < 0.4 || dw > 1.3) continue;
+      const double dt = double(q.s - r.s);
+      if (std::fabs(dt + 3.5 * us_) < tol) ev.p1_db = 20 * std::log10(peak_env(q) / lvl);
+      if (std::fabs(dt + 1.5 * us_) < tol) ev.p2_db = 20 * std::log10(peak_env(q) / lvl);
+    }
+    if (ev.decoded || c_.report_undecoded) out.push_back(std::move(ev));
+  }
+}
+
+Event Detector::demod(uint64_t s_abs, uint64_t e_abs) const {
+  Event ev;
+  ev.sample = s_abs;
+  ev.p6_start = double(s_abs);
+  const double w = double(e_abs - s_abs) / us_;
+  ev.nbits = w < 23 ? 56 : 112;
+  // filtered copy of the segment
+  const long pad = long(std::ceil(4.0 * us_)), half = long(taps_.size() / 2);
+  const long a = std::max(0L, long(s_abs - base_) - pad), bnd = std::min(long(buf_.size()), long(e_abs - base_) + pad);
+  std::vector<cf> zf(size_t(bnd - a));
+  for (long i = a; i < bnd; ++i) {
+    cf acc = 0;
+    for (long k = -half; k <= half; ++k) {
+      long j = i - k;
+      if (j >= 0 && j < long(buf_.size())) acc += taps_[size_t(k + half)] * buf_[size_t(j)];
+    }
+    zf[size_t(i - a)] = acc;
+  }
+  const double s = double(long(s_abs - base_) - a), e = double(long(e_abs - base_) - a);
+  // carrier offset from the squared signal (removes the 180 degree reversals)
+  std::complex<double> acc = 0;
+  cf prev = 0;
+  bool first = true;
+  for (long i = long(s + 0.4 * us_); i < long(e - 0.4 * us_); ++i) {
+    cf q = zf[size_t(i)] * zf[size_t(i)];
+    if (!first) acc += std::complex<double>(q * std::conj(prev));
+    prev = q; first = false;
+  }
+  const double wr = std::arg(acc) / 2;  // rad/sample
+  ev.cfo_hz = wr * c_.fs / (2 * kPi);
+  for (size_t i = 0; i < zf.size(); ++i) zf[i] *= std::polar(1.0f, float(-wr * double(i)));
+  // try first-reversal positions 1.40..3.90 us after the run start; vote on identical messages
+  struct Cand { int votes = 0; double tsum = 0; std::vector<double> confs; };
+  std::map<std::vector<uint8_t>, Cand> cands;
+  const int nb = ev.nbits;
+  std::vector<uint8_t> bits(static_cast<size_t>(nb), uint8_t(0));
+  for (int step = 0; step <= 100; ++step) {
+    const double t0us = 1.40 + 0.025 * step;  // first data reversal 1.75 us after the P6 edge (+ a merged P2)
+    const double t0 = s + t0us * us_;
+    if (t0 + (0.25 * nb + 0.2) * us_ >= double(zf.size()) - 2) continue;
+    double csum = 0;
+    for (int k = 0; k < nb; ++k) {
+      const double tk = t0 + 0.25 * k * us_;
+      cf x = interp(zf, tk - 0.125 * us_), y = interp(zf, tk + 0.125 * us_);
+      double d = double(std::real(y * std::conj(x))) / (double(std::abs(x) * std::abs(y)) + 1e-12);
+      bits[size_t(k)] = d < 0 ? 1 : 0;
+      csum += std::fabs(d);
+    }
+    // the sync phase reversal must sit 0.5 us before the first data chip, with no reversal in between
+    auto rev = [&](double at) {
+      cf x = interp(zf, at - 0.125 * us_), y = interp(zf, at + 0.125 * us_);
+      return double(std::real(y * std::conj(x))) / (double(std::abs(x) * std::abs(y)) + 1e-12);
+    };
+    if (rev(t0 - 0.5 * us_) > -0.3 || rev(t0 - 0.25 * us_) < 0.3) continue;
+    // constant phase before the SPR, and the bit timing must put the pulse centre where it was
+    // detected (edges are smeared symmetrically by the envelope smoothing, the centre is not)
+    if (rev(t0 - 1.0 * us_) < 0.3 || rev(t0 - 1.25 * us_) < 0.3) continue;
+    // the trailing edge always belongs to P6 (a P2 may have been merged in front): it must sit
+    // 0.5 us after the last chip, smeared late by the envelope smoothing
+    // compare energy just before and just after the expected end (robust when a weak
+    // pulse's tail dips under the detection threshold)
+    {
+      const double end = t0 + (0.25 * nb + 0.5) * us_;
+      auto power = [&](double a0, double a1) {
+        double p = 0; int k = 0;
+        for (long i = long(a0); i < long(a1) && i < long(zf.size()); ++i, ++k) p += std::norm(zf[size_t(i)]);
+        return k ? p / k : 0.0;
+      };
+      const double in = power(end - 0.7 * us_, end - 0.2 * us_), out = power(end + 0.25 * us_, end + 0.75 * us_);
+      if (in < 4.0 * out) continue;            // signal must stop near the expected end (> 6 dB step)
+      if (e > end + 0.45 * us_) continue;      // and the detected pulse must not run on well past it
+    }
+    Uplink u = parse_uplink(bits.data(), bits.size());
+    if (!u.valid) continue;
+    auto& c = cands[bits];
+    ++c.votes; c.tsum += t0; c.confs.push_back(csum / nb);
+  }
+  const std::vector<uint8_t>* best = nullptr;
+  const Cand* bc = nullptr;
+  for (const auto& kv : cands) {
+    const double cm = *std::max_element(kv.second.confs.begin(), kv.second.confs.end());
+    if (!bc || kv.second.votes > bc->votes ||
+        (kv.second.votes == bc->votes && cm > *std::max_element(bc->confs.begin(), bc->confs.end()))) {
+      best = &kv.first; bc = &kv.second;
+    }
+  }
+  if (!best) return ev;
+  ev.bits = *best;
+  ev.msg = parse_uplink(best->data(), best->size());
+  ev.votes = bc->votes;
+  ev.conf = *std::max_element(bc->confs.begin(), bc->confs.end());
+  ev.decoded = bc->votes >= c_.min_votes;
+  // first data reversal sits 1.75 us after the P6 leading edge
+  ev.p6_start = double(a) + double(base_) + bc->tsum / bc->votes - 1.75 * us_;
+  return ev;
+}
+
+}  // namespace d1030

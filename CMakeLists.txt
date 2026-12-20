@@ -1,0 +1,48 @@
+cmake_minimum_required(VERSION 3.16)
+project(dump1030 VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  add_compile_options(-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion)
+endif()
+
+add_library(dump1030core STATIC
+  src/crc.cpp
+  src/uplink.cpp
+  src/modulator.cpp
+  src/detector.cpp
+  src/timebase.cpp
+  src/output.cpp)
+target_include_directories(dump1030core PUBLIC include)
+
+add_executable(dump1030 src/main.cpp)
+target_link_libraries(dump1030 PRIVATE dump1030core)
+
+add_executable(iqgen tools/iqgen.cpp)
+target_link_libraries(iqgen PRIVATE dump1030core)
+
+include(CTest)
+if(BUILD_TESTING)
+  add_executable(unit_tests
+    tests/main.cpp
+    tests/test_crc.cpp
+    tests/test_uplink.cpp
+    tests/test_demod.cpp
+    tests/test_stream.cpp
+    tests/test_timebase.cpp
+    tests/test_output.cpp)
+  target_link_libraries(unit_tests PRIVATE dump1030core)
+  add_test(NAME unit_tests COMMAND unit_tests)
+  add_test(NAME cli_roundtrip
+    COMMAND ${CMAKE_COMMAND}
+      -DIQGEN=$<TARGET_FILE:iqgen> -DDUMP=$<TARGET_FILE:dump1030>
+      -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_roundtrip.cmake)
+endif()
+
+install(TARGETS dump1030 iqgen RUNTIME DESTINATION bin)

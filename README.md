@@ -1,0 +1,66 @@
+# dump1030
+
+Decoder for Mode S **interrogations** (uplink, 1030 MHz) from raw IQ samples.
+It reads IQ on stdin and writes one JSON object per line (or AVR with `--avr`).
+
+```sh
+airspy_rx -f 1030 -a 10000000 -t 2 -r /dev/stdout | dump1030 > uplink.jsonl
+```
+
+There are no dependencies beyond a C++17 compiler and CMake.
+
+## What it decodes
+
+- P1/P2/P6 detection. DPSK demodulation at 4 Mchip/s, with CFO estimation and voting over several timing offsets.
+- UF0, 4, 5, 11, 16, 20, 21 and 24.
+  - The address comes from the Address/Parity field: AP = CRC xor ap(addr). It is recovered by inverting ap() over GF(2).
+  - UF11 all-calls: PR, II or SI from IC/CL.
+  - UF4/5/20/21: PC, RR, DI, SD, and IIS or SIS. This tells you which radar is talking to which aircraft.
+  - UF0/16: RL, AQ and DS. TCAS broadcasts (UF16 to FFFFFF, UDS 0x32) also give the sender's address.
+- Timestamps in µs. With a live stream, a lower-envelope host-clock timebase is used: the minimum of (host time − sample time) over a window. Lost USB samples are reported as `gap` lines. With `--start-us` the timebase is fixed: t = start + n/fs.
+
+## Output
+
+```json
+{"type":"uplink","t_us":1797789123456789.250,"sample":123456789,"fmt":"P6","bits":56,"uf":11,
+ "hex":"589B000005DD7C","addr":"FFFFFF","allcall":true,"snr_db":18.6,"width_us":16.30,
+ "cfo_hz":-1840,"conf":0.973,"votes":8,"p1_db":-0.4,"p2_db":-0.4,"pr":1,"si":35}
+{"type":"gap","sample":200000000,"lost_us":2048}
+{"type":"sync","sample":300000000,"host_us":...,"t_us":...}
+```
+
+- `t_us` is the leading edge of P6, in µs since the epoch.
+- `p1_db` and `p2_db` give the P1/P2 level relative to P6.
+- `--all` also prints P6 pulses that could not be decoded (`"decoded":false`).
+
+## Generating test signals
+
+`iqgen` synthesises interrogations as int16 IQ, so tests need no large captures:
+
+```sh
+iqgen --rate 10e6 --duration-us 400 --noise 20 \
+      --event t_us=50,uf=11,pr=1,si=35 \
+      --event t_us=150,uf=4,addr=4D2258,di=3,sis=35 | dump1030 --start-us 0
+```
+
+Event keys are `t_us uf addr pr ii si pc rr di iis sis rl aq ds ma amp phase p5 nopreamble`.
+
+## Build and test
+
+```sh
+cmake -S . -B build && cmake --build build -j && ctest --test-dir build --output-on-failure
+```
+
+The tests are written test-first, with a tiny built-in harness and no external framework. They cover:
+- CRC and AP;
+- field roundtrips;
+- demodulation over sample rate, fractional offset and CFO;
+- known timing slips;
+- determinism under any chunking;
+- the timebase with simulated USB jitter and dropped samples;
+- the exact JSON and AVR output.
+
+## Notes
+
+- Use at least 8 Msps; 10 Msps is recommended. The chips are 0.25 µs long.
+- On a Raspberry Pi, decoding 10 Msps takes about 30 % of one core.

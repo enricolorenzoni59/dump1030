@@ -1,10 +1,11 @@
-cmake_minimum_required(VERSION 3.16)
+cmake_minimum_required(VERSION 3.19)  # string(JSON) in the CLI tests
 project(dump1030 VERSION 0.1.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
-if(NOT CMAKE_BUILD_TYPE)
+get_property(multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+if(NOT multi_config AND NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
@@ -33,7 +34,7 @@ target_link_libraries(dump1030 PRIVATE dump1030core)
 add_dependencies(dump1030 gitversion)
 target_include_directories(dump1030 PRIVATE ${GEN_DIR})
 target_compile_definitions(dump1030 PRIVATE DUMP1030_VERSION="${PROJECT_VERSION}"
-                                            DUMP1030_BUILD_TYPE="${CMAKE_BUILD_TYPE}")
+                                            DUMP1030_BUILD_TYPE="$<CONFIG>")
 
 add_executable(iqgen tools/iqgen.cpp)
 target_link_libraries(iqgen PRIVATE dump1030core)
@@ -59,7 +60,8 @@ if(BUILD_TESTING)
       -DIQGEN=$<TARGET_FILE:iqgen> -DDUMP=$<TARGET_FILE:dump1030>
       -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_info.cmake)
   add_test(NAME cli_badargs
-    COMMAND ${CMAKE_COMMAND} -DDUMP=$<TARGET_FILE:dump1030>
+    COMMAND ${CMAKE_COMMAND} -DDUMP=$<TARGET_FILE:dump1030> -DIQGEN=$<TARGET_FILE:iqgen>
+      -DSCRIPTS=${CMAKE_CURRENT_SOURCE_DIR}/scripts
       -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_badargs.cmake)
 endif()
 

@@ -3,6 +3,7 @@
 #include "test.hpp"
 #include "dump1030/crc.hpp"
 #include "dump1030/uplink.hpp"
+#include <stdexcept>
 
 using namespace d1030;
 
@@ -121,4 +122,11 @@ TEST(address_verified_only_for_allcall) {
   UplinkSpec r; r.uf = 4; r.address = 0x4D2258; r.di = 3; r.sis = 35;
   b = build_uplink(r);
   CHECK(!parse_uplink(b.data(), b.size()).addr_verified);
+}
+
+TEST(build_rejects_unknown_format) {
+  UplinkSpec s; s.uf = 7;
+  bool threw = false;
+  try { (void)build_uplink(s); } catch (const std::invalid_argument&) { threw = true; }
+  CHECK(threw);
 }

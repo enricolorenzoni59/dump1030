@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <map>
+#include <random>
 
 namespace d1030 {
 
@@ -19,7 +20,7 @@ cf interp(const std::vector<cf>& z, double t) {
   return z[i] * (1.0f - f) + z[i + 1] * f;
 }
 
-struct Run { long s, e; };
+struct Run { long s, e; bool open = false; };  // open: still on at the end of the look-ahead
 }  // namespace
 
 Detector::Detector(const DetectorConfig& c) : c_(c), us_(c.fs / 1e6) {
@@ -39,10 +40,39 @@ Detector::Detector(const DetectorConfig& c) : c_(c), us_(c.fs / 1e6) {
     sum += s * w;
   }
   for (auto& v : taps_) v = float(v / sum);
+  // median / 10th percentile of the smoothed noise envelope, for short captures where the median
+  // is taken by the signal. Measured on deterministic complex Gaussian noise smoothed like env.
+  {
+    std::mt19937 rng(12345);
+    std::normal_distribution<float> g(0.0f, 1.0f);
+    const size_t N = 60000, L = size_t(smooth_);
+    std::vector<float> mag(N), env(N);
+    for (auto& m : mag) m = std::abs(cf(g(rng), g(rng)));
+    double acc = 0;
+    for (size_t i = 0; i < N; ++i) {
+      acc += mag[i];
+      if (i >= L) acc -= mag[i - L];
+      env[i] = float(acc / double(std::min(i + 1, L)));
+    }
+    std::vector<float> e(env.begin() + long(L), env.end());
+    std::nth_element(e.begin(), e.begin() + long(e.size() / 2), e.end());
+    const double med = e[e.size() / 2];
+    std::nth_element(e.begin(), e.begin() + long(e.size() / 10), e.end());
+    q10_ratio_ = med / std::max(1e-9, double(e[e.size() / 10]));
+  }
 }
 
 void Detector::push(const cf* z, size_t n, std::vector<Event>& out) {
+  const size_t old = buf_.size();
   buf_.insert(buf_.end(), z, z + n);
+  // corrupt samples (NaN, inf, absurd magnitudes from a bad f32 source) become silence
+  for (size_t i = old; i < buf_.size(); ++i) {
+    const cf v = buf_[i];
+    if (!std::isfinite(v.real()) || !std::isfinite(v.imag()) || std::fabs(v.real()) > 1e9f || std::fabs(v.imag()) > 1e9f) {
+      buf_[i] = cf(0.0f, 0.0f);
+      ++n_bad_;
+    }
+  }
   while (base_ + buf_.size() >= (next_block_ + 1) * block_ + tail_) {
     process_block(next_block_, false, out);
     ++next_block_;
@@ -100,14 +130,16 @@ void Detector::process_block(uint64_t b, bool final, std::vector<Event>& out) {
   if (be - bs < block_ / 2 && b == 0) {
     std::vector<float> s(env.begin(), env.end());
     std::nth_element(s.begin(), s.begin() + long(s.size() / 10), s.end());
-    noise_ = std::max(1e-9, double(s[s.size() / 10]) * 2.56);  // Rayleigh: median / 10th percentile = 2.56
+    noise_ = std::max(1e-9, double(s[s.size() / 10]) * q10_ratio_);
   }
   // A noiseless block (synthetic data, digital loopback) has a ~zero median: the threshold would
   // sit in the filter ringing and merge everything. Only then (median > 80 dB under the peak, which
   // no real ADC gives) put the floor 40 dB under the peak.
   const double peak = double(*std::max_element(env.begin(), env.end()));
-  const double noise_used = noise_ < peak * 1e-4 ? peak * 1e-2 : noise_;
-  const float thr = float(noise_used * std::pow(10.0, c_.threshold_db / 20.0));
+  const bool noiseless = noise_ < peak * 1e-4;
+  const double noise_used = noiseless ? peak * 1e-2 : noise_;
+  // noiseless: detect 20 dB under the peak at most, whatever the threshold (else nothing passes)
+  const float thr = float(noise_used * std::pow(10.0, (noiseless ? std::min(c_.threshold_db, 20.0) : c_.threshold_db) / 20.0));
   // runs above threshold, merging short dips (phase reversals)
   std::vector<Run> runs;
   // Bridge the short envelope dips at DPSK phase reversals, but only inside a run that is already
@@ -127,7 +159,38 @@ void Detector::process_block(uint64_t b, bool final, std::vector<Event>& out) {
       last_on = long(i);
     }
   }
-  if (cur_s >= 0 && last_on + 1 < long(n)) runs.push_back({cur_s, last_on + 1});
+  if (cur_s >= 0) runs.push_back({cur_s, last_on + 1, last_on + 1 >= long(n)});
+  // Strong signals: filter ringing can keep the P1-P2 and P2-P6 gaps above the threshold. Split a
+  // run where the envelope stays 10 dB under the run's peak for more than 0.4 us (DPSK phase
+  // reversal dips are much shorter, and P1/P2 gaps are 1.2 and 0.7 us).
+  {
+    std::vector<Run> split;
+    const long min_dip = std::lround(0.4 * us_);
+    for (const auto& r : runs) {
+      const float pk = *std::max_element(env.begin() + r.s, env.begin() + r.e);
+      const float lo = pk * 0.316f;
+      long s0 = r.s, dip_s = -1;
+      for (long i = r.s; i < r.e; ++i) {
+        if (env[size_t(i)] < lo) {
+          if (dip_s < 0) dip_s = i;
+        } else {
+          if (dip_s >= 0 && i - dip_s > min_dip && dip_s > s0) { split.push_back({s0, dip_s, false}); s0 = i; }
+          dip_s = -1;
+        }
+      }
+      split.push_back({s0, (dip_s >= 0 && r.e - dip_s > min_dip && !r.open) ? dip_s : r.e, r.open});
+    }
+    // trim each pulse to where it is within 10 dB of its own peak (ringing at the edges of a
+    // strong pulse otherwise moves its start; weak pulses are unaffected: their -10 dB point is
+    // under the threshold already)
+    for (auto& q : split) {
+      const float pk = *std::max_element(env.begin() + q.s, env.begin() + q.e);
+      const float lo = pk * 0.316f;
+      while (q.s + 1 < q.e && env[size_t(q.s)] < lo) ++q.s;
+      while (!q.open && q.e - 1 > q.s && env[size_t(q.e - 1)] < lo) --q.e;
+    }
+    runs.swap(split);
+  }
   auto peak_env = [&](const Run& r) { return double(*std::max_element(env.begin() + r.s, env.begin() + r.e)); };
   auto median_env = [&](const Run& r) {
     std::vector<float> v(env.begin() + r.s, env.begin() + r.e);
@@ -141,10 +204,10 @@ void Detector::process_block(uint64_t b, bool final, std::vector<Event>& out) {
     const uint64_t margin = uint64_t(2.0 * us_);
     if (s_abs + margin < bs || s_abs >= be + margin) continue;
     const double w = double(r.e - r.s) / us_;
-    const bool nominal = (w > 14.5 && w < 19.0) || (w > 28.5 && w < 33.0);
+    const bool nominal = !r.open && ((w > 14.5 && w < 19.0) || (w > 28.5 && w < 33.0));
     // A P6 followed by other signal (another pulse, a carrier tail) gives a longer run: try it
     // as a 56- then a 112-bit P6 with the nominal end, but only behind a P1/P2 preamble.
-    const bool longer = !nominal && w >= 19.0 && w < 150.0;
+    const bool longer = !nominal && w >= 19.0;  // includes runs still on at the end of the look-ahead
     if (!nominal && !longer) continue;
     // P1 at -3.5 us, P2 at -1.5 us from the P6 leading edge
     const double tol = 0.3 * us_;

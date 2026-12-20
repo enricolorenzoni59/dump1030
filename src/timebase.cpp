@@ -29,7 +29,13 @@ void Timebase::observe(uint64_t sample_end, int64_t host_ns) {
     else recent_min = std::min(recent_min, o.second);
   }
   const int64_t gap_ns = int64_t(gap_us_ * 1e3);
-  if (older_min != INT64_MAX && recent_min - older_min > gap_ns) {
+  // The recent window must be homogeneous: late reads from before the loss at its start would
+  // put its minimum between the old and the new floor and split one loss into several.
+  int64_t newest_min = INT64_MAX;
+  for (const auto& o : obs_)
+    if (o.first + conf / 2 >= sample_end) newest_min = std::min(newest_min, o.second);
+  const bool settled = newest_min != INT64_MAX && recent_min > newest_min - std::max<int64_t>(200000, gap_ns / 5);
+  if (older_min != INT64_MAX && recent_min - older_min > gap_ns && settled) {
     // Locate the jump: the earliest observation from which every later offset stays above
     // the old floor by more than gap_ns. The samples were lost just before that read.
     std::vector<int64_t> suffix_min(obs_.size());
@@ -63,6 +69,12 @@ int64_t Timebase::to_ns(double sample) const {
   for (size_t i = segments_.size(); i-- > 0;)
     if (double(segments_[i].first) <= sample) { base = segments_[i].second; break; }
   return base + samples_ns(sample, fs_);
+}
+
+void Timebase::forget_before(uint64_t sample) {
+  size_t drop = 0;
+  while (drop + 1 < segments_.size() && segments_[drop + 1].first <= sample) ++drop;
+  segments_.erase(segments_.begin(), segments_.begin() + long(drop));
 }
 
 std::vector<Gap> Timebase::take_gaps() {

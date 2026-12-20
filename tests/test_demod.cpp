@@ -4,6 +4,7 @@
 #include "dump1030/detector.hpp"
 #include "dump1030/modulator.hpp"
 #include "dump1030/uplink.hpp"
+#include <limits>
 #include <random>
 
 using namespace d1030;
@@ -187,18 +188,24 @@ TEST(p6_followed_by_other_signal_still_decodes) {
   CHECK_EQ(ok, total);
 }
 
-// ...but a long pulse without P1/P2 in front is not forced into a decode.
+// ...but a long pulse with no P6 in it (a carrier with phase jumps, no preamble) is never
+// forced into a decode, at any level.
 TEST(long_pulse_without_preamble_is_not_forced) {
-  SynthConfig c; c.duration_us = 200; c.noise_rms = 15; c.seed = 77;
-  UplinkSpec s; s.uf = 4; s.address = 0x4D2258; s.di = 3; s.sis = 35;
-  Burst b = burst(40, s, 2000); b.preamble = false;
-  auto z = synthesize(c, {b});
-  for (long i = 600; i < 900; ++i) z[size_t(i)] += cf(300.0f, 150.0f);
-  CHECK_EQ(run(z, c.fs).size(), size_t(0));
+  int decodes = 0;
+  for (int seed = 1; seed <= 50; ++seed) {
+    SynthConfig c; c.duration_us = 200; c.noise_rms = 15; c.seed = uint32_t(seed);
+    auto z = synthesize(c, {});
+    std::mt19937 rng{uint32_t(seed)};
+    float ph = 0;
+    for (long i = 400; i < 400 + 200 + seed * 13; ++i) {
+      if (i % 3 == 0 && rng() % 2) ph += 3.14159f;  // random 180-degree reversals every 0.3 us
+      z[size_t(i)] += std::polar(1500.0f, ph);
+    }
+    for (auto& e : run(z, c.fs)) decodes += e.decoded;
+  }
+  CHECK_EQ(decodes, 0);
 }
 
-// A 56-bit P6 followed by a tail must never come out as a (wrong) 112-bit message: the clear
-// power drop at the 56-bit end rules the long format out. (Seen live on the E200 loopback.)
 TEST(short_p6_with_tail_never_decodes_as_long) {
   int wrong = 0, right = 0;
   for (int seed = 1; seed <= 300; ++seed) {
@@ -215,4 +222,97 @@ TEST(short_p6_with_tail_never_decodes_as_long) {
   std::fprintf(stderr, "  right %d wrong %d of 300\n", right, wrong);
   CHECK_EQ(wrong, 0);
   CHECK(right >= 290);
+}
+
+// The noise estimate of a capture too short for a median must match that of a long one.
+TEST(short_capture_noise_estimate_matches_long) {
+  int short_ok = 0, long_ok = 0;
+  for (int seed = 1; seed <= 20; ++seed) {
+    for (double dur : {100.0, 6500.0}) {
+      SynthConfig c; c.duration_us = dur; c.noise_rms = 100; c.seed = uint32_t(seed);
+      auto ev = run(synthesize(c, {burst(50, allcall_si35(), 400)}), c.fs);
+      const bool ok = ev.size() == 1 && ev[0].decoded;
+      (dur < 1000 ? short_ok : long_ok) += ok;
+    }
+  }
+  std::fprintf(stderr, "  short %d long %d of 20\n", short_ok, long_ok);
+  CHECK(short_ok >= long_ok - 2);
+}
+
+// A noiseless signal must decode at every allowed threshold.
+TEST(noiseless_signal_decodes_at_any_threshold) {
+  for (double t : {3.0, 8.0, 20.0, 40.0}) {
+    SynthConfig c; c.duration_us = 200; c.noise_rms = 0;
+    DetectorConfig dc; dc.threshold_db = t;
+    Detector d(dc); std::vector<Event> ev;
+    auto z = synthesize(c, {burst(50, allcall_si35(), 8000)});
+    d.push(z.data(), z.size(), ev); d.flush(ev);
+    if (ev.size() != 1 || !ev[0].decoded) std::fprintf(stderr, "  threshold %.0f dB: %zu events\n", t, ev.size());
+    CHECK(ev.size() == 1 && ev[0].decoded);
+  }
+}
+
+// A P6 followed by a carrier much longer than the block look-ahead, anywhere in the stream.
+TEST(p6_followed_by_long_carrier_decodes_anywhere) {
+  for (double t : {50.0, 3000.0, 6530.0, 6540.0}) {
+    SynthConfig c; c.duration_us = 7000; c.noise_rms = 15; c.seed = 9;
+    auto bits = build_uplink(allcall_si35());
+    auto z = synthesize(c, {burst(t, allcall_si35(), 2000)});
+    const long from = long((t + 3.5 + 16.25) * 10);
+    for (long i = from; i < from + 1600 && i < long(z.size()); ++i) z[size_t(i)] += cf(300.0f, 150.0f);
+    auto ev = run(z, c.fs);
+    const bool ok = ev.size() == 1 && ev[0].decoded && bits_equal(ev[0].bits, bits);
+    if (!ok) std::fprintf(stderr, "  P1 at %.0f us: %zu events\n", t, ev.size());
+    CHECK(ok);
+  }
+}
+
+// Non-finite or absurd samples (f32 input) must not poison the stream after them.
+TEST(non_finite_samples_do_not_poison_the_stream) {
+  SynthConfig c; c.duration_us = 20000; c.noise_rms = 20; c.seed = 3;
+  auto z = synthesize(c, {burst(100, allcall_si35()), burst(15000, allcall_si35())});
+  z[50000] = cf(std::numeric_limits<float>::quiet_NaN(), 0.0f);
+  z[50001] = cf(std::numeric_limits<float>::infinity(), 1.0f);
+  z[50002] = cf(3e30f, -3e30f);
+  auto ev = run(z, c.fs);
+  int dec = 0;
+  for (auto& e : ev) dec += e.decoded;
+  CHECK_EQ(dec, 2);
+}
+
+// P2 bridged into the P6 (here: the 0.7 us gap filled, as by a multipath echo), so the detector
+// sees one run starting at P2: bits and timing must still be exact.
+TEST(p2_merged_into_p6_keeps_bits_and_timing) {
+  SynthConfig c; c.duration_us = 120; c.noise_rms = 20; c.seed = 5;
+  UplinkSpec s; s.uf = 4; s.address = 0x4D2258; s.di = 3; s.sis = 35;
+  auto bits = build_uplink(s);
+  auto z = synthesize(c, {burst(40, s, 2000)});
+  for (long i = 428; i < 435; ++i) z[size_t(i)] += cf(1000.0f, 0.0f);  // 42.8..43.5 us
+  DetectorConfig dc; Detector d(dc); std::vector<Event> ev;
+  d.push(z.data(), z.size(), ev); d.flush(ev);
+  CHECK_EQ(ev.size(), size_t(1));
+  if (ev.empty()) return;
+  CHECK(ev[0].width_us > 16.0 && ev[0].width_us < 17.0);  // width of the P6 alone
+  CHECK(ev[0].decoded && bits_equal(ev[0].bits, bits));
+  CHECK_NEAR(ev[0].p6_start / 10, 43.5, 0.06);
+  CHECK(std::isnan(ev[0].p2_db));  // no separate P2 pulse to measure
+}
+
+// A very strong interrogation (a radar a few km away) at a low threshold: filter ringing fills
+// the P1-P2 and P2-P6 gaps above the threshold. Pulses must still be separated by their dips.
+TEST(very_strong_signal_pulses_are_separated) {
+  for (double t : {3.0, 8.0}) {
+    SynthConfig c; c.duration_us = 120; c.noise_rms = 1; c.seed = 6;
+    DetectorConfig dc; dc.threshold_db = t;
+    Detector d(dc); std::vector<Event> ev;
+    auto z = synthesize(c, {burst(40, allcall_si35(), 5000)});  // ~70 dB above the noise
+    d.push(z.data(), z.size(), ev); d.flush(ev);
+    CHECK_EQ(ev.size(), size_t(1));
+    if (ev.empty()) continue;
+    CHECK(ev[0].decoded);
+    CHECK_NEAR(ev[0].p6_start / 10, 43.5, 0.06);
+    CHECK_NEAR(ev[0].p1_db, 0.0, 1.0);
+    CHECK_NEAR(ev[0].p2_db, 0.0, 1.0);
+    CHECK_NEAR(ev[0].width_us, 16.4, 0.6);
+  }
 }

@@ -29,6 +29,9 @@ class Timebase {
   // gap stay right after it is found. Ask once the sample is at least confirm_s() old.
   int64_t to_ns(double sample) const;
   double confirm_s() const { return fixed_ ? 0.0 : confirm_s_; }
+  // Drop the offsets of stretches that ended before `sample` (nothing older will be asked).
+  void forget_before(uint64_t sample);
+  size_t stretches() const { return segments_.empty() ? 1 : segments_.size(); }
   std::vector<Gap> take_gaps();
   int64_t offset_ns() const { return base_ns_; }
   bool fixed() const { return fixed_; }

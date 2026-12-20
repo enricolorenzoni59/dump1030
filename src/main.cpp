@@ -27,7 +27,9 @@ namespace {
 constexpr const char* kAuthor = "Enrico Lorenzoni";
 
 std::string version_line() {
-  return std::string("dump1030 ") + DUMP1030_VERSION + " (commit " + DUMP1030_GIT_COMMIT + ", " + DUMP1030_GIT_DATE + ")";
+  const std::string tag = DUMP1030_GIT_TAG;
+  return std::string("dump1030 ") + DUMP1030_VERSION + (tag.empty() ? "" : " [" + tag + "]") + " (commit " +
+         DUMP1030_GIT_COMMIT + ", " + DUMP1030_GIT_DATE + ")";
 }
 
 void usage(FILE* f) {
@@ -42,7 +44,7 @@ void usage(FILE* f) {
                "  --min-votes N        timing offsets that must agree (default 3)\n"
                "  --all                also report P6 pulses that could not be decoded\n"
                "  --avr                AVR lines @<12 MHz ticks><hex>; instead of JSONL\n"
-               "  --start-us T         fixed timebase: t = T + sample/rate (no host clock)\n"
+               "  --start-us T         fixed timebase: t = T + sample/rate (no host clock); T in us, exact to 1 ns\n"
                "  --window-s S         host-clock lower-envelope window (default 10)\n"
                "  --gap-us U           report lost samples above U microseconds (default 1000)\n"
                "  --sync-s S           emit a sync line every S seconds (default 10, 0 = off)\n"
@@ -67,6 +69,23 @@ double num(const char* opt, const char* v, double lo, double hi) {
   }
   return x;
 }
+int inum(const char* opt, const char* v, int lo, int hi) {
+  char* end = nullptr;
+  errno = 0;
+  const long x = std::strtol(v, &end, 10);
+  if (errno || end == v || *end != '\0' || x < lo || x > hi) {
+    std::fprintf(stderr, "dump1030: invalid value '%s' for %s (expected an integer %d..%d)\n", v, opt, lo, hi);
+    std::exit(2);
+  }
+  return int(x);
+}
+// stdout carries the capture: any write error must end the run with a failure, never silently.
+void check_stdout() {
+  if (std::fflush(stdout) != 0 || std::ferror(stdout)) {
+    std::fprintf(stderr, "dump1030: write error on stdout: %s\n", std::strerror(errno));
+    std::exit(1);
+  }
+}
 int64_t now_ns() {
   return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch())
       .count();
@@ -78,7 +97,9 @@ int main(int argc, char** argv) {
   std::string fmt = "s16", input;
   bool avr = false, stats = false, fixed = false, quiet = false;
   std::string note;
-  double start_us = 0, window_s = 10, gap_us = 1000, sync_s = 10, latency_s = -1;
+  int64_t start_ns = 0;
+  std::string start_arg;
+  double window_s = 10, gap_us = 1000, sync_s = 10, latency_s = -1;
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     auto val = [&]() -> const char* {
@@ -89,10 +110,17 @@ int main(int argc, char** argv) {
     else if (a == "--format") fmt = val();
     else if (a == "--input") input = val();
     else if (a == "--threshold-db") dc.threshold_db = num("--threshold-db", val(), 3, 40);
-    else if (a == "--min-votes") dc.min_votes = int(num("--min-votes", val(), 1, 50));
+    else if (a == "--min-votes") dc.min_votes = inum("--min-votes", val(), 1, 50);
     else if (a == "--all") dc.report_undecoded = true;
     else if (a == "--avr") avr = true;
-    else if (a == "--start-us") { fixed = true; start_us = num("--start-us", val(), -1e17, 1e17); }
+    else if (a == "--start-us") {
+      fixed = true;
+      start_arg = val();
+      if (!parse_us_to_ns(start_arg.c_str(), start_ns)) {
+        std::fprintf(stderr, "dump1030: invalid value '%s' for --start-us (decimal us, at most 3 decimals, |t| <= 4e15)\n", start_arg.c_str());
+        return 2;
+      }
+    }
     else if (a == "--window-s") window_s = num("--window-s", val(), 1, 3600);
     else if (a == "--gap-us") gap_us = num("--gap-us", val(), 10, 1e7);
     else if (a == "--sync-s") sync_s = num("--sync-s", val(), 0, 86400);
@@ -143,7 +171,7 @@ int main(int argc, char** argv) {
     std::fprintf(e, "# input: %s, format %s, rate %.0f Hz\n", input.empty() ? "stdin" : input.c_str(), fmt.c_str(), dc.fs);
     std::fprintf(e, "# detector: threshold_db %g, min_votes %d, report_undecoded %s\n", dc.threshold_db, dc.min_votes,
                  dc.report_undecoded ? "yes" : "no");
-    if (fixed) std::fprintf(e, "# timebase: fixed, start_us %.3f\n", start_us);
+    if (fixed) std::fprintf(e, "# timebase: fixed, start_us %s\n", format_ns_as_us(start_ns).c_str());
     else std::fprintf(e, "# timebase: host clock (system_clock), window_s %g, gap_us %g, latency_s %g\n", window_s, gap_us, latency_s);
     if (avr || fixed || sync_s <= 0) std::fprintf(e, "# output: %s\n", avr ? "AVR" : "JSONL");
     else std::fprintf(e, "# output: JSONL, sync every %g s\n", sync_s);
@@ -152,7 +180,7 @@ int main(int argc, char** argv) {
   }
   FILE* in = stdin;
   if (!input.empty() && !(in = std::fopen(input.c_str(), "rb"))) { std::perror(input.c_str()); return 1; }
-  Timebase tb = fixed ? Timebase(dc.fs, int64_t(std::llround(start_us * 1e3))) : Timebase(dc.fs, window_s, gap_us);
+  Timebase tb = fixed ? Timebase(dc.fs, start_ns) : Timebase(dc.fs, window_s, gap_us);
   Detector det(dc);
   std::vector<Event> ev;
   const size_t chunk = size_t(1) << 18;
@@ -161,7 +189,10 @@ int main(int argc, char** argv) {
   uint64_t total = 0, next_sync = 0;
   std::map<int, uint64_t> by_uf;
   uint64_t decoded = 0;
-  const uint64_t hold = uint64_t(latency_s * dc.fs);
+  // Hold events long enough for a gap to be confirmed (confirm_s plus up to two reads) before
+  // their time is fixed; --latency-s can only lengthen it, or set 0 to print at once.
+  const uint64_t confirm_hold = fixed ? 0 : uint64_t(tb.confirm_s() * dc.fs) + 2 * chunk;
+  const uint64_t hold = latency_s == 0 ? 0 : std::max(uint64_t(latency_s * dc.fs), confirm_hold);
   std::deque<Event> pending;
   auto print = [&](const Event& e) {
     if (avr) { if (e.decoded) std::printf("%s\n", format_avr(e, dc.fs).c_str()); }
@@ -205,9 +236,13 @@ int main(int argc, char** argv) {
     have -= n * bps;
     total += n;
     tb.observe(total, host);
+    {
+      auto gaps = tb.take_gaps();  // taken in every mode, so they never pile up
+      if (!avr)
+        for (const auto& g : gaps)
+          std::printf("{\"type\":\"gap\",\"sample\":%llu,\"lost_us\":%.0f}\n", (unsigned long long)g.sample, g.lost_us);
+    }
     if (!avr) {
-      for (const auto& g : tb.take_gaps())
-        std::printf("{\"type\":\"gap\",\"sample\":%llu,\"lost_us\":%.0f}\n", (unsigned long long)g.sample, g.lost_us);
       if (!fixed && sync_s > 0 && total >= next_sync) {
         std::printf("{\"type\":\"sync\",\"sample\":%llu,\"host_us\":%s,\"t_us\":%s}\n", (unsigned long long)total,
                     format_ns_as_us(host).c_str(), format_ns_as_us(tb.to_ns(double(total))).c_str());
@@ -217,12 +252,18 @@ int main(int argc, char** argv) {
     det.push(z.data(), n, ev);
     emit(ev);
     drain(false);
-    std::fflush(stdout);
+    // offsets of stretches before the oldest event still waiting are no longer needed
+    tb.forget_before(pending.empty() ? (total > hold ? total - hold : 0) : pending.front().sample);
+    check_stdout();
     if (got == 0) break;
   }
   det.flush(ev);
   emit(ev);
   drain(true);
+  check_stdout();
+  if (det.bad_samples())
+    std::fprintf(stderr, "dump1030: warning: %llu non-finite or absurd input samples were zeroed\n",
+                 (unsigned long long)det.bad_samples());
   if (stats && !quiet) {
     std::fprintf(stderr, "dump1030: %.1f s of samples, %llu P6 pulses, %llu decoded", double(total) / dc.fs,
                  (unsigned long long)det.pulses_p6(), (unsigned long long)decoded);

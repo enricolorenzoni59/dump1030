@@ -21,6 +21,14 @@
 # Any argument is passed on to dump1030.
 set -euo pipefail
 
+# rate, sample format and input come from the board: refuse overrides before touching it
+for a in "$@"; do
+  case $a in
+    --rate|--rate=*|--format|--format=*|--input|--input=*)
+      echo "run-e200: $a is set by this script (use RATE=...; the board always sends s16)" >&2; exit 2 ;;
+  esac
+done
+
 URI=${URI:-ip:192.168.1.10}
 FREQ=${FREQ:-1030000000}
 RATE=${RATE:-10000000}

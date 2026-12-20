@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <random>
+#include <stdexcept>
 
 namespace d1030 {
 
@@ -36,6 +37,12 @@ std::complex<double> burst_at(const Burst& b, double t) {
 }  // namespace
 
 std::vector<cf> synthesize(const SynthConfig& c, const std::vector<Burst>& bursts) {
+  if (!(c.fs > 0) || !std::isfinite(c.fs) || !(c.duration_us >= 0) || !std::isfinite(c.duration_us) ||
+      c.duration_us * c.fs / 1e6 > 4e9 || !(c.noise_rms >= 0) || !std::isfinite(c.noise_rms) || !std::isfinite(c.cfo_hz))
+    throw std::invalid_argument("synthesize: bad rate, duration, noise or cfo");
+  for (const auto& b : bursts)
+    if (!std::isfinite(b.t_us) || !std::isfinite(b.amplitude) || !std::isfinite(b.phase) || !std::isfinite(b.p5_amplitude))
+      throw std::invalid_argument("synthesize: non-finite burst parameter");
   const size_t n = size_t(std::llround(c.duration_us * c.fs / 1e6));
   std::vector<std::complex<double>> acc(n, 0.0);
   const int os = std::max(1, c.oversample);
@@ -68,11 +75,13 @@ std::vector<cf> synthesize(const SynthConfig& c, const std::vector<Burst>& burst
     }
   }
   std::mt19937 rng(c.seed);
-  std::normal_distribution<double> g(0.0, c.noise_rms / std::sqrt(2.0));
+  // normal_distribution needs a positive sigma: no noise at all when noise_rms == 0
+  std::normal_distribution<double> g(0.0, c.noise_rms > 0 ? c.noise_rms / std::sqrt(2.0) : 1.0);
   std::vector<cf> out(n);
   for (size_t i = 0; i < n; ++i) {
     double t = double(i) / c.fs;
-    auto v = acc[i] * std::polar(1.0, 2 * kPi * c.cfo_hz * t) + std::complex<double>(g(rng), g(rng));
+    auto v = acc[i] * std::polar(1.0, 2 * kPi * c.cfo_hz * t);
+    if (c.noise_rms > 0) v += std::complex<double>(g(rng), g(rng));
     out[i] = cf(float(v.real()), float(v.imag()));
   }
   return out;

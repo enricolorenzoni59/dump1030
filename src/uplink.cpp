@@ -2,6 +2,9 @@
 // Copyright (C) 2026 Enrico Lorenzoni
 #include "dump1030/uplink.hpp"
 
+#include <stdexcept>
+#include <string>
+
 #include "dump1030/crc.hpp"
 
 namespace d1030 {
@@ -34,7 +37,8 @@ uint32_t sd_field(const UplinkSpec& s) {
 
 std::vector<uint8_t> build_uplink(const UplinkSpec& s) {
   const int n = uplink_length(s.uf);
-  std::vector<uint8_t> b(size_t(n ? n : 56), 0);
+  if (n == 0) throw std::invalid_argument("unknown uplink format UF" + std::to_string(s.uf));
+  std::vector<uint8_t> b(size_t(n), 0);
   uint32_t addr = s.address & 0xFFFFFF;
   switch (s.uf) {
     case 0:

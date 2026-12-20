@@ -48,6 +48,7 @@ class Detector {
   uint64_t samples() const { return base_ + buf_.size(); }
   double noise() const { return noise_; }
   uint64_t pulses_p6() const { return n_p6_; }
+  uint64_t bad_samples() const { return n_bad_; }  // non-finite or absurd input samples zeroed
 
  private:
   void process_block(uint64_t b, bool final, std::vector<Event>& out);
@@ -63,7 +64,8 @@ class Detector {
   uint64_t next_block_ = 0;
   double noise_ = 0;
   double last_emitted_ = -1e18;  // p6_start of the last event emitted (dedup across block overlaps)
-  uint64_t n_p6_ = 0;
+  uint64_t n_p6_ = 0, n_bad_ = 0;
+  double q10_ratio_ = 2.0;
 };
 
 }  // namespace d1030

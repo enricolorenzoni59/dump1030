@@ -9,6 +9,39 @@ airspy_rx -f 1030 -a 10000000 -t 2 -r /dev/stdout | dump1030 > uplink.jsonl
 
 There are no dependencies beyond a C++17 compiler and CMake.
 
+## Quickstart
+
+```sh
+git clone https://github.com/enricolorenzoni59/dump1030 && cd dump1030
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
+ctest --test-dir build                      # all tests should pass
+
+# synthetic check, no radio needed
+build/iqgen --duration-us 300 --noise 20 --event t_us=50,uf=11,pr=1,si=35 | build/dump1030 --start-us 0
+```
+
+### Airspy R2 / Mini (airspy_rx)
+
+```sh
+airspy_rx -f 1030 -a 10000000 -t 2 -g 16 -r /dev/stdout | build/dump1030 > uplink.jsonl
+```
+
+`-t 2` gives int16 IQ. Choose the receiver with `-s <serial>`.
+
+### AD9361 / AD936x over libiio 1.0 (ADALM-Pluto, AntSDR E200, …)
+
+```sh
+U=ip:192.168.1.10          # or ip:pluto.local, usb:
+iio_attr -u $U -c ad9361-phy altvoltage0 frequency 1030000000          # RX LO
+iio_attr -u $U -i -c ad9361-phy voltage0 sampling_frequency 10000000
+iio_attr -u $U -i -c ad9361-phy voltage0 rf_bandwidth 8000000
+iio_attr -u $U -i -c ad9361-phy voltage0 gain_control_mode manual
+iio_attr -u $U -i -c ad9361-phy voltage0 hardwaregain 60
+iio_rwdev -u $U -b 262144 cf-ad9361-lpc voltage0 voltage1 | build/dump1030 --rate 10e6 > uplink.jsonl
+```
+
+The AD9361 delivers 12-bit samples in int16, so the default `--format s16` is correct. Over Ethernet, 10 Msps (40 MB/s) can exceed what iiod sustains, so watch for `gap` lines. In libiio 1.0, `iio_rwdev` replaces `iio_readdev`.
+
 ## What it decodes
 
 - P1/P2/P6 detection. DPSK demodulation at 4 Mchip/s, with CFO estimation and voting over several timing offsets.
